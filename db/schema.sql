@@ -1,4 +1,4 @@
--- This service owns these five tables: users, api_tokens, recordings, mixer_sessions, scenes.
+-- This service owns these six tables: users, api_tokens, recordings, mixer_sessions, scenes, presets.
 -- (Copied from the web app's db/schema.sql, which also holds the AuraMix consent/event tables that
 -- the web app still serves itself. Until the web app switches over, keep the two files in step.)
 --
@@ -138,4 +138,26 @@ CREATE TABLE IF NOT EXISTS scenes (
   PRIMARY KEY (id),
   KEY idx_scenes_owner (owner_id, updated_at),
   CONSTRAINT fk_scenes_owner FOREIGN KEY (owner_id) REFERENCES users (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ---------------------------------------------------------------------------
+-- presets
+-- ---------------------------------------------------------------------------
+--
+-- A user's saved amp presets ("My presets"). The CLIENT mints the id (`amp-<ms>-<random>`) because the
+-- preset exists in the browser before any account does, and merging on sign-in matches by id.
+--
+-- **The key is (owner_id, id), never `id` alone.** Client-minted ids are not globally unique, and with
+-- `id` as the key a second account sending somebody else's id would hit the same row. With the pair, the
+-- same id under another owner is simply a different row, and nothing one account sends can touch another's.
+CREATE TABLE IF NOT EXISTS presets (
+  owner_id   CHAR(36)      NOT NULL,
+  id         VARCHAR(64)   NOT NULL,
+  name       VARCHAR(100)  NOT NULL,
+  created_at BIGINT        NOT NULL,
+  updated_at BIGINT        NOT NULL,
+  data       JSON          NOT NULL,
+  PRIMARY KEY (owner_id, id),
+  KEY idx_presets_owner (owner_id, created_at),
+  CONSTRAINT fk_presets_owner FOREIGN KEY (owner_id) REFERENCES users (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

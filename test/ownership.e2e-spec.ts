@@ -70,7 +70,12 @@ run('ownership against a real database (e2e)', () => {
   });
 
   it('refuses every data route without a token', async () => {
-    for (const p of ['/api/recordings', '/api/sessions', '/api/scenes']) {
+    for (const p of [
+      '/api/recordings',
+      '/api/sessions',
+      '/api/scenes',
+      '/api/presets',
+    ]) {
       await request(server()).get(p).expect(401);
     }
   });
@@ -197,6 +202,104 @@ run('ownership against a real database (e2e)', () => {
       .expect(404);
     await request(server())
       .delete(`/api/scenes/${cid}`)
+      .set(as(tokenA))
+      .expect(204);
+  });
+
+  it('presets: isolated per account, same id under two accounts is two rows, an older write never wins', async () => {
+    const preset = (name: string, updatedAt: number, gain = 1) => ({
+      name,
+      createdAt: 1000,
+      updatedAt,
+      settings: { gain },
+    });
+    const id = `amp-${stamp}-1`;
+    await request(server())
+      .put(`/api/presets/${id}`)
+      .set(as(tokenA))
+      .send(preset('alice live', 2000, 7))
+      .expect(200);
+
+    // bob sends the SAME id: with the id alone as the key this would have hit alice's row
+    await request(server())
+      .put(`/api/presets/${id}`)
+      .set(as(tokenB))
+      .send(preset('bob live', 5000, 9))
+      .expect(200);
+    const a = (
+      await request(server()).get('/api/presets').set(as(tokenA)).expect(200)
+    ).body as Array<{ id: string; name: string; settings: { gain: number } }>;
+    const b = (
+      await request(server()).get('/api/presets').set(as(tokenB)).expect(200)
+    ).body as Array<{ id: string; name: string; settings: { gain: number } }>;
+    expect(a.find((p) => p.id === id)).toMatchObject({
+      name: 'alice live',
+      settings: { gain: 7 },
+    });
+    expect(b.find((p) => p.id === id)).toMatchObject({
+      name: 'bob live',
+      settings: { gain: 9 },
+    });
+    expect(a.map((p) => p.name)).not.toContain('bob live');
+
+    // an older edit arriving late must not overwrite a newer one; a newer one must
+    await request(server())
+      .put(`/api/presets/${id}`)
+      .set(as(tokenA))
+      .send(preset('stale', 1500, 1))
+      .expect(200);
+    const afterStale = (
+      await request(server()).get('/api/presets').set(as(tokenA))
+    ).body as Array<{ id: string; name: string; settings: { gain: number } }>;
+    // the name AND the settings must both have survived the stale write
+    expect(afterStale.find((p) => p.id === id)).toMatchObject({
+      name: 'alice live',
+      settings: { gain: 7 },
+    });
+    await request(server())
+      .put(`/api/presets/${id}`)
+      .set(as(tokenA))
+      .send(preset('alice v2', 3000, 8))
+      .expect(200);
+    const afterNew = (
+      await request(server()).get('/api/presets').set(as(tokenA))
+    ).body as Array<{ id: string; name: string; settings: { gain: number } }>;
+    expect(afterNew.find((p) => p.id === id)).toMatchObject({
+      name: 'alice v2',
+      settings: { gain: 8 },
+    });
+
+    // bob cannot delete alice's; and a delete of his own leaves hers
+    await request(server())
+      .delete(`/api/presets/amp-${stamp}-nope`)
+      .set(as(tokenB))
+      .expect(404);
+    await request(server())
+      .delete(`/api/presets/${id}`)
+      .set(as(tokenB))
+      .expect(204);
+    const stillA = (await request(server()).get('/api/presets').set(as(tokenA)))
+      .body as Array<{ id: string }>;
+    expect(stillA.map((p) => p.id)).toContain(id);
+
+    // validation
+    await request(server())
+      .put('/api/presets/bad%20id')
+      .set(as(tokenA))
+      .send(preset('x', 1))
+      .expect(404);
+    await request(server())
+      .put(`/api/presets/${id}`)
+      .set(as(tokenA))
+      .send({ ...preset('x', 1), settings: [] })
+      .expect(400);
+    await request(server())
+      .put(`/api/presets/${id}`)
+      .set(as(tokenA))
+      .send({ ...preset('   ', 1) })
+      .expect(400);
+    await request(server())
+      .delete(`/api/presets/${id}`)
       .set(as(tokenA))
       .expect(204);
   });
