@@ -22,8 +22,12 @@ const mysql = require('mysql2/promise');
       throw new Error('DB_SCHEMA_NAME must be letters, digits, underscore');
     sql = sql.replaceAll('tone_studio_db', name);
   }
+  const host = process.env.DB_HOST?.trim() || '127.0.0.1';
+  // Honoured only for this machine: see publicKeyRetrievalAllowed() in src/database/database.service.ts.
+  const loopback = ['127.0.0.1', 'localhost', '::1'].includes(host.toLowerCase());
   const connection = await mysql.createConnection({
-    host: process.env.DB_HOST?.trim() || '127.0.0.1',
+    host,
+    allowPublicKeyRetrieval: loopback && process.env.DB_ALLOW_PUBLIC_KEY_RETRIEVAL?.trim() === '1',
     port: Number(process.env.DB_PORT ?? 3306),
     user: process.env.DB_USER?.trim() || 'root',
     password: process.env.DB_PASSWORD ?? '',

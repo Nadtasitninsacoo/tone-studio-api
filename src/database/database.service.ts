@@ -1,6 +1,21 @@
 import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import mysql from 'mysql2/promise';
 
+/**
+ * `caching_sha2_password` (MySQL 8's default) needs the server's RSA key on a first connection
+ * without TLS, and fetching it over an untrusted network lets someone substitute their own and
+ * recover the password — so the driver refuses by default. On the same machine (loopback) there
+ * is no such path, so `DB_ALLOW_PUBLIC_KEY_RETRIEVAL=1` is honoured **only** when the host is
+ * local; for any other host it is ignored and the safe refusal stands (use TLS there).
+ */
+export function publicKeyRetrievalAllowed(
+  host: string,
+  flag: string | undefined = process.env.DB_ALLOW_PUBLIC_KEY_RETRIEVAL,
+): boolean {
+  if (flag?.trim() !== '1') return false;
+  return ['127.0.0.1', 'localhost', '::1'].includes(host.trim().toLowerCase());
+}
+
 export type DatabaseState = 'not-configured' | 'ok' | 'unreachable';
 
 /**
@@ -28,8 +43,10 @@ export class DatabaseService implements OnModuleDestroy {
     if (!this.isConfigured()) return null;
     if (this.pool) return this.pool;
 
+    const host = process.env.DB_HOST?.trim() || '127.0.0.1';
     this.pool = mysql.createPool({
-      host: process.env.DB_HOST?.trim() || '127.0.0.1',
+      host,
+      allowPublicKeyRetrieval: publicKeyRetrievalAllowed(host),
       port: Number(process.env.DB_PORT ?? 3306),
       user: process.env.DB_USER?.trim() || 'root',
       password: process.env.DB_PASSWORD ?? '',
