@@ -4,6 +4,7 @@ import './load-env';
 
 import { Logger } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module';
 
 /**
@@ -23,7 +24,10 @@ const DEFAULT_ORIGINS = [
 ];
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create<NestExpressApplication>(AppModule);
+  // A saved scene is two JSON blobs and is bigger than the 100 KB default; auth bodies are tiny and
+  // length-checked before any hashing, so one ceiling is safe.
+  app.useBodyParser('json', { limit: '1mb' });
   const logger = new Logger('Bootstrap');
 
   const origins = process.env.CORS_ORIGIN

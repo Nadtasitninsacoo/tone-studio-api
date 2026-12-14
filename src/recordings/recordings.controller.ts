@@ -1,96 +1,126 @@
 import {
-  Body,
   Controller,
   Delete,
   Get,
+  Headers,
   HttpCode,
-  HttpStatus,
   Param,
   Post,
   Query,
+  Req,
   Res,
+  StreamableFile,
   UploadedFile,
+  UseGuards,
   UseInterceptors,
+  Body,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
-import type { Response } from 'express';
+import type { Request, Response } from 'express';
+import { diskStorage } from 'multer';
+import { unauthorized } from '../auth/auth.errors';
+import { AuthGuard, CurrentUser } from '../auth/auth.guard';
+import { AuthService, bearerFrom, type AuthUser } from '../auth/auth.service';
+import { verifyGrant } from '../common/file-grant';
+import { parseRange } from '../common/http-range';
+import {
+  MAX_UPLOAD_BYTES,
+  RecordingsService,
+  ensureRecordingsRoot,
+  newRecordingFilename,
+} from './recordings.service';
 
-import type {
-  CreateRecordingFields,
-  Recording,
-  RecordingMeta,
-} from './recording.types';
-import { MAX_UPLOAD_BYTES, RecordingsService } from './recordings.service';
-
-@Controller('recordings')
+@Controller('api/recordings')
 export class RecordingsController {
-  constructor(private readonly recordings: RecordingsService) {}
+  constructor(
+    private readonly recordings: RecordingsService,
+    private readonly auth: AuthService,
+  ) {}
 
-  /** List every take, newest first. Metadata only — no waveform envelopes. */
   @Get()
-  findAll(): Promise<RecordingMeta[]> {
-    return this.recordings.findAll();
+  @UseGuards(AuthGuard)
+  list(@CurrentUser() user: AuthUser) {
+    return this.recordings.list(user);
   }
 
-  /**
-   * Accept a WAV upload plus its metadata.
-   *
-   * Held in memory rather than streamed to a temp file: the file is already fully
-   * formed in the browser before upload, and the size ceiling keeps this bounded.
-   */
   @Post()
+  @UseGuards(AuthGuard)
   @UseInterceptors(
     FileInterceptor('file', {
+      storage: diskStorage({
+        destination: (_req, _file, cb) => cb(null, ensureRecordingsRoot()),
+        filename: (_req, _file, cb) => cb(null, newRecordingFilename()),
+      }),
       limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 },
     }),
   )
   create(
+    @CurrentUser() user: AuthUser,
     @UploadedFile() file: Express.Multer.File | undefined,
-    @Body() fields: CreateRecordingFields,
-  ): Promise<Recording> {
-    return this.recordings.create(file, fields);
+    @Body() fields: Record<string, unknown>,
+  ) {
+    return this.recordings.create(user, file, fields ?? {});
   }
 
-  /** One take, including its waveform envelope. */
   @Get(':id')
-  findOne(@Param('id') id: string): Promise<Recording> {
-    return this.recordings.findOne(id);
-  }
-
-  /**
-   * Serve the audio payload.
-   *
-   * Uses `res.sendFile` so Express handles Range requests — without byte ranges
-   * the browser's <audio> element cannot seek within the file.
-   *
-   * `?download=1` forces a download instead of inline playback. This matters
-   * because the HTML `download` attribute is ignored on cross-origin links, so
-   * the header is the only way to make "Download" work against a separate API host.
-   */
-  @Get(':id/file')
-  async streamFile(
-    @Param('id') id: string,
-    @Query('download') download: string | undefined,
-    @Res() res: Response,
-  ): Promise<void> {
-    const recording = await this.recordings.findMeta(id);
-
-    res.type('audio/wav');
-    if (download === '1' || download === 'true') {
-      res.setHeader(
-        'Content-Disposition',
-        `attachment; filename="${recording.name}"`,
-      );
-    }
-    // Takes are immutable once written, so they can be cached hard.
-    res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
-
-    res.sendFile(this.recordings.audioPathFor(recording));
+  @UseGuards(AuthGuard)
+  findOne(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    return this.recordings.findOne(user, id);
   }
 
   @Delete(':id')
-  @HttpCode(HttpStatus.NO_CONTENT)
-  remove(@Param('id') id: string): Promise<void> {
-    return this.recordings.remove(id);
+  @UseGuards(AuthGuard)
+  @HttpCode(200)
+  async remove(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    await this.recordings.remove(user, id);
+    return { ok: true };
+  }
+
+  /**
+   * Two ways in, both checked: a grant (`?g=`, for `<audio src>` / `<a download>`) or the
+   * session token. Streamed, never buffered, with `Range` so an `<audio>` element can seek.
+   */
+  @Get(':id/file')
+  async file(
+    @Param('id') id: string,
+    @Query('g') grant: string | undefined,
+    @Query('download') download: string | undefined,
+    @Headers('range') rangeHeader: string | undefined,
+    @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    const grantOk = verifyGrant(id, grant);
+    let owner: AuthUser | null = null;
+    if (!grantOk) {
+      owner = await this.auth.userFromToken(bearerFrom(request.headers));
+      if (owner === null) throw unauthorized();
+    }
+
+    const file = await this.recordings.fileFor(id, owner, grantOk);
+    const name = file.name.replace(/[^\w.\- ]+/g, '_') || 'take';
+    response.setHeader('Content-Type', 'audio/wav');
+    response.setHeader('Accept-Ranges', 'bytes');
+    // Private: one person's recording must not be held by a shared proxy.
+    response.setHeader('Cache-Control', 'private, max-age=0, must-revalidate');
+    if (download === '1') {
+      // Required, not cosmetic: the HTML `download` attribute is ignored cross-origin.
+      response.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${name}.wav"`,
+      );
+    }
+
+    const range = parseRange(rangeHeader, file.size);
+    if (range === null) {
+      response.setHeader('Content-Length', String(file.size));
+      return new StreamableFile(file.stream());
+    }
+    response.status(206);
+    response.setHeader(
+      'Content-Range',
+      `bytes ${range.start}-${range.end}/${file.size}`,
+    );
+    response.setHeader('Content-Length', String(range.end - range.start + 1));
+    return new StreamableFile(file.stream(range));
   }
 }

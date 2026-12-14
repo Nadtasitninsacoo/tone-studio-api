@@ -1,249 +1,252 @@
-import {
-  BadRequestException,
-  Injectable,
-  NotFoundException,
-  OnModuleInit,
-} from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
+import { createReadStream, mkdirSync } from 'node:fs';
+import { open, stat, unlink } from 'node:fs/promises';
+import path from 'node:path';
+import { Injectable } from '@nestjs/common';
+import { apiError, noDatabase } from '../auth/auth.errors';
+import type { AuthUser } from '../auth/auth.service';
+import { signGrant } from '../common/file-grant';
+import { isUuid } from '../common/ids';
+import { DatabaseService } from '../database/database.service';
 
-import type {
-  CreateRecordingFields,
-  Recording,
-  RecordingMeta,
-} from './recording.types';
-import { RecordingsStorage } from './recordings.storage';
+/** About 25 minutes of 48 kHz stereo lossless. The file is written to disk by multer, not buffered. */
+export const MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
 
-/** Hard ceiling on an upload. ~30 min of 48 kHz stereo 16-bit is about 330 MB. */
-export const MAX_UPLOAD_BYTES = 400 * 1024 * 1024;
+/** Where take audio lives. Not in MySQL: a lossless take is ~345 MB an hour. */
+export function recordingsRoot(): string {
+  return path.resolve(
+    process.cwd(),
+    process.env.RECORDINGS_DIR?.trim() || 'data/recordings',
+  );
+}
 
-/** Envelope resolution the frontend sends. Guards against absurd payloads. */
-const MAX_PEAKS = 4096;
+export function ensureRecordingsRoot(): string {
+  const root = recordingsRoot();
+  mkdirSync(root, { recursive: true });
+  return root;
+}
+
+export const newRecordingFilename = (): string => `${randomUUID()}.wav`;
+
+const notFound = () => apiError(404, 'not-found', 'ไม่พบเทคนี้');
+
+const META_COLUMNS = `id, name, created_at AS createdAt, duration_sec AS durationSec,
+  size_bytes AS sizeBytes, sample_rate AS sampleRate, channels,
+  peak_db AS peakDb, device_label AS deviceLabel`;
+
+type Row = Record<string, unknown>;
+
+/** Row → the wire shape, with playback URLs already granted (the elements that use them cannot send a header). */
+function toMeta(row: Row) {
+  const id = String(row.id);
+  const grant = signGrant(id);
+  return {
+    id,
+    name: String(row.name),
+    createdAt: Number(row.createdAt),
+    durationSec: Number(row.durationSec),
+    sizeBytes: Number(row.sizeBytes),
+    sampleRate: Number(row.sampleRate),
+    channels: Number(row.channels),
+    peakDb: Number(row.peakDb),
+    deviceLabel: typeof row.deviceLabel === 'string' ? row.deviceLabel : '',
+    fileUrl: `/api/recordings/${id}/file?g=${grant}`,
+    downloadUrl: `/api/recordings/${id}/file?g=${grant}&download=1`,
+  };
+}
 
 /**
- * Control characters, stripped from any text we store or log.
- *
- * eslint's no-control-regex is disabled deliberately: the rule exists to catch a
- * control character typed into a pattern by accident, and here matching them is
- * the entire purpose.
+ * **`owner_id = ?` is in the WHERE clause of every statement, and `user.id` is the only thing
+ * that may fill it** — never an id from the request. A miss and a not-yours are the same 404,
+ * so the API cannot be asked whether an id exists on the server.
  */
-// eslint-disable-next-line no-control-regex
-const CONTROL_CHARS = /[\u0000-\u001F\u007F]/g;
-
-/** Only IDs matching this may ever reach the filesystem. */
-const ID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-
 @Injectable()
-export class RecordingsService implements OnModuleInit {
-  constructor(private readonly storage: RecordingsStorage) {}
+export class RecordingsService {
+  constructor(private readonly database: DatabaseService) {}
 
-  async onModuleInit(): Promise<void> {
-    await this.storage.ensureReady();
+  private pool() {
+    const pool = this.database.getPool();
+    if (pool === null) throw noDatabase();
+    return pool;
   }
 
-  /** Metadata only — the history list has no waveforms to draw. */
-  findAll(): Promise<RecordingMeta[]> {
-    return this.storage.list();
+  async list(user: AuthUser) {
+    const [rows] = await this.pool().execute(
+      `SELECT ${META_COLUMNS} FROM recordings WHERE owner_id = ? ORDER BY created_at DESC`,
+      [user.id],
+    );
+    return (rows as Row[]).map(toMeta);
   }
 
-  /**
-   * Validate an ID before it is used in a path.
-   *
-   * The ID becomes a filename, so anything other than a UUID we generated is
-   * rejected outright. This is what stops `../../etc/passwd` style traversal —
-   * the pattern is an allowlist, not an escaping attempt.
-   */
-  private assertValidId(id: string): void {
-    if (!ID_PATTERN.test(id)) {
-      throw new BadRequestException('Malformed recording id.');
-    }
+  async findOne(user: AuthUser, id: string) {
+    if (!isUuid(id)) throw notFound();
+    const [rows] = await this.pool().execute(
+      `SELECT ${META_COLUMNS}, peaks FROM recordings WHERE id = ? AND owner_id = ?`,
+      [id, user.id],
+    );
+    const row = (rows as Row[])[0];
+    if (row === undefined) throw notFound();
+    return {
+      ...toMeta(row),
+      peaks: Array.isArray(row.peaks) ? (row.peaks as unknown[]) : [],
+    };
   }
 
-  /** Metadata without the envelope. Used by the file and delete routes. */
-  async findMeta(id: string): Promise<RecordingMeta> {
-    this.assertValidId(id);
-    const recording = await this.storage.findById(id);
-    if (!recording) throw new NotFoundException(`No recording with id ${id}.`);
-    return recording;
-  }
-
-  /** Full record, including the waveform envelope from its sidecar file. */
-  async findOne(id: string): Promise<Recording> {
-    const meta = await this.findMeta(id);
-    return { ...meta, peaks: await this.storage.readPeaks(id) };
-  }
-
-  async remove(id: string): Promise<void> {
-    this.assertValidId(id);
-    const removed = await this.storage.remove(id);
-    if (!removed) throw new NotFoundException(`No recording with id ${id}.`);
-  }
-
-  audioPathFor(recording: RecordingMeta): string {
-    return this.storage.audioPath(recording.id);
-  }
-
-  /**
-   * Persist an uploaded take.
-   *
-   * Everything from the client is treated as untrusted: the filename is
-   * regenerated, the numeric metadata is range-checked, and the payload itself is
-   * verified to actually be a RIFF/WAVE file rather than merely claiming to be.
-   */
+  /** `file` was already written to disk by multer under a name of ours, never the client's. */
   async create(
+    user: AuthUser,
     file: Express.Multer.File | undefined,
-    fields: CreateRecordingFields,
-  ): Promise<Recording> {
-    if (!file?.buffer?.length) {
-      throw new BadRequestException(
-        'No audio file was uploaded under field "file".',
-      );
+    fields: Record<string, unknown>,
+  ) {
+    const pool = this.pool();
+    if (!file) throw apiError(400, 'no-file', 'ไม่มีไฟล์เสียง');
+
+    const discard = () => unlink(file.path).catch(() => {});
+
+    // Allowlist, not trust: the first 12 bytes of a WAV are `RIFF`, a size, then `WAVE`.
+    if (!(await looksLikeWav(file.path))) {
+      await discard();
+      throw apiError(400, 'not-wav', 'ไฟล์ไม่ใช่ WAV');
     }
-    if (file.size > MAX_UPLOAD_BYTES) {
-      throw new BadRequestException(
-        `Upload exceeds ${MAX_UPLOAD_BYTES} bytes.`,
-      );
-    }
 
-    this.assertRiffWave(file.buffer);
-
-    const id = randomUUID();
-    const peaks = this.parsePeaks(fields.peaks);
-
-    const meta: RecordingMeta = {
-      id,
-      name: this.sanitiseName(fields.name, id),
-      createdAt: this.parseNumber(fields.createdAt, 'createdAt', {
-        min: 0,
-        fallback: Date.now(),
-      }),
-      durationSec: this.parseNumber(fields.durationSec, 'durationSec', {
-        min: 0,
-        max: 24 * 60 * 60,
-        fallback: 0,
-      }),
-      sizeBytes: file.size,
-      sampleRate: this.parseNumber(fields.sampleRate, 'sampleRate', {
-        min: 1000,
-        max: 768_000,
-        fallback: 48_000,
-      }),
-      channels: this.parseNumber(fields.channels, 'channels', {
-        min: 1,
-        max: 32,
-        fallback: 1,
-      }),
-      peakDb: this.parseNumber(fields.peakDb, 'peakDb', {
-        min: -200,
-        max: 0,
-        fallback: 0,
-      }),
-      deviceLabel: this.sanitiseText(fields.deviceLabel, 'Unknown input'),
+    const text = (key: string, fallback = '') =>
+      typeof fields[key] === 'string' ? fields[key] : fallback;
+    const num = (key: string, fallback: number) => {
+      const value = Number(fields[key]);
+      return Number.isFinite(value) ? value : fallback;
     };
 
-    await this.storage.save(meta, peaks, file.buffer);
-
-    // Echo the envelope back so the client need not re-fetch what it just sent.
-    return { ...meta, peaks };
-  }
-
-  /**
-   * Confirm the payload really is a WAV.
-   *
-   * A `Content-Type` header is just a claim. Checking the RIFF/WAVE magic bytes
-   * costs nothing and stops us storing whatever a client felt like sending under
-   * a `.wav` name.
-   */
-  private assertRiffWave(buffer: Buffer): void {
-    const isRiffWave =
-      buffer.length >= 12 &&
-      buffer.toString('ascii', 0, 4) === 'RIFF' &&
-      buffer.toString('ascii', 8, 12) === 'WAVE';
-
-    if (!isRiffWave) {
-      throw new BadRequestException(
-        'Uploaded file is not a RIFF/WAVE audio file.',
-      );
-    }
-  }
-
-  /**
-   * Build a safe display filename.
-   *
-   * Path separators and traversal sequences are stripped rather than escaped, and
-   * the result is only ever metadata — the on-disk name is always `<uuid>.wav`.
-   */
-  private sanitiseName(raw: string | undefined, id: string): string {
-    const base = (raw ?? '')
-      .replace(/[\\/]/g, '')
-      .replace(/\.{2,}/g, '.')
-      .replace(/[^\w.\- ]/g, '')
-      .trim()
-      .slice(0, 120);
-
-    if (!base) return `take-${id.slice(0, 8)}.wav`;
-    return base.toLowerCase().endsWith('.wav') ? base : `${base}.wav`;
-  }
-
-  private sanitiseText(raw: string | undefined, fallback: string): string {
-    const cleaned = (raw ?? '').replace(CONTROL_CHARS, '').trim().slice(0, 200);
-    return cleaned || fallback;
-  }
-
-  private parseNumber(
-    raw: string | undefined,
-    field: string,
-    bounds: { min?: number; max?: number; fallback: number },
-  ): number {
-    if (raw === undefined || raw === '') return bounds.fallback;
-
-    const value = Number(raw);
-    if (!Number.isFinite(value)) {
-      throw new BadRequestException(
-        `Field "${field}" must be a finite number.`,
-      );
-    }
-    if (bounds.min !== undefined && value < bounds.min) {
-      throw new BadRequestException(
-        `Field "${field}" must be >= ${bounds.min}.`,
-      );
-    }
-    if (bounds.max !== undefined && value > bounds.max) {
-      throw new BadRequestException(
-        `Field "${field}" must be <= ${bounds.max}.`,
-      );
-    }
-    return value;
-  }
-
-  /** Parse the waveform envelope, clamping each bucket into 0..1. */
-  private parsePeaks(raw: string | undefined): number[] {
-    if (!raw) return [];
-
-    let parsed: unknown;
+    // A malformed envelope is dropped, not rejected: it is a drawing, and the take is still worth keeping.
+    let peaks: number[] = [];
     try {
-      parsed = JSON.parse(raw);
+      const parsed: unknown = JSON.parse(text('peaks', '[]'));
+      if (Array.isArray(parsed))
+        peaks = parsed.filter((n): n is number => Number.isFinite(n));
     } catch {
-      throw new BadRequestException(
-        'Field "peaks" must be a JSON array of numbers.',
-      );
+      peaks = [];
     }
 
-    if (!Array.isArray(parsed)) {
-      throw new BadRequestException(
-        'Field "peaks" must be a JSON array of numbers.',
-      );
-    }
-    if (parsed.length > MAX_PEAKS) {
-      throw new BadRequestException(
-        `Field "peaks" may contain at most ${MAX_PEAKS} values.`,
-      );
-    }
+    const id = path.basename(file.filename, '.wav');
+    const row = {
+      id,
+      name: text('name', 'take').slice(0, 255),
+      createdAt: num('createdAt', Date.now()),
+      durationSec: num('durationSec', 0),
+      sizeBytes: file.size,
+      sampleRate: num('sampleRate', 48000),
+      channels: num('channels', 2),
+      // -Infinity is not valid JSON and would arrive as null; the client substitutes a finite floor, this is the backstop.
+      peakDb: num('peakDb', -200),
+      deviceLabel: text('deviceLabel').slice(0, 255),
+    };
 
-    return parsed.map((value) => {
-      const numeric = Number(value);
-      if (!Number.isFinite(numeric)) return 0;
-      return Math.min(1, Math.max(0, numeric));
-    });
+    try {
+      await pool.execute(
+        `INSERT INTO recordings
+           (id, owner_id, name, created_at, duration_sec, size_bytes, sample_rate, channels,
+            peak_db, device_label, peaks, file_path)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          row.id,
+          user.id,
+          row.name,
+          row.createdAt,
+          row.durationSec,
+          row.sizeBytes,
+          row.sampleRate,
+          row.channels,
+          row.peakDb,
+          row.deviceLabel,
+          JSON.stringify(peaks),
+          file.filename,
+        ],
+      );
+    } catch (error) {
+      await discard(); // an unreferenced file is harmless, but there is no reason to keep it
+      throw error;
+    }
+    return { ...toMeta(row), peaks };
+  }
+
+  async remove(user: AuthUser, id: string): Promise<void> {
+    if (!isUuid(id)) throw notFound();
+    const pool = this.pool();
+    const [rows] = await pool.execute(
+      'SELECT file_path AS filePath FROM recordings WHERE id = ? AND owner_id = ?',
+      [id, user.id],
+    );
+    const row = (rows as Row[])[0];
+    if (row === undefined) throw notFound();
+
+    await pool.execute('DELETE FROM recordings WHERE id = ? AND owner_id = ?', [
+      id,
+      user.id,
+    ]);
+    // Row first, file second: the other order can leave a row pointing at nothing (a broken take);
+    // this can at worst leave a file nothing references (disk space, not a lie).
+    await unlink(this.pathOf(row.filePath)).catch(() => {});
+  }
+
+  /**
+   * The audio's path. `grantOk` means a valid grant for this id was presented (it was minted on a
+   * request that carried the real token); otherwise the owner condition goes in the statement.
+   */
+  async fileFor(id: string, owner: AuthUser | null, grantOk: boolean) {
+    if (!isUuid(id)) throw notFound();
+    const pool = this.pool();
+    const [rows] =
+      grantOk || owner === null
+        ? await pool.execute(
+            'SELECT name, file_path AS filePath FROM recordings WHERE id = ?',
+            [id],
+          )
+        : await pool.execute(
+            'SELECT name, file_path AS filePath FROM recordings WHERE id = ? AND owner_id = ?',
+            [id, owner.id],
+          );
+    const row = (rows as Row[])[0];
+    if (row === undefined) throw notFound();
+
+    const absolute = this.pathOf(row.filePath);
+    let size: number;
+    try {
+      size = (await stat(absolute)).size;
+    } catch {
+      // The row exists and the file does not: 410, not 404 — the row is the evidence it was once here.
+      throw apiError(410, 'file-missing', 'แถวข้อมูลยังอยู่ แต่ไฟล์เสียงหายไป');
+    }
+    return {
+      name: String(row.name),
+      size,
+      stream: (range?: { start: number; end: number }) =>
+        createReadStream(absolute, range),
+    };
+  }
+
+  /**
+   * Always resolved **inside** the recordings root, from the basename only. The stored value comes
+   * from our own database, but "cannot contain a traversal today" is a property of the other file.
+   * (Taking only the basename also lets rows written by the old web app — `data/recordings/x.wav` — resolve.)
+   */
+  private pathOf(stored: unknown): string {
+    const root = recordingsRoot();
+    const absolute = path.join(root, path.basename(String(stored)));
+    if (!absolute.startsWith(root + path.sep)) throw notFound();
+    return absolute;
+  }
+}
+
+async function looksLikeWav(file: string): Promise<boolean> {
+  const handle = await open(file, 'r');
+  try {
+    const head = Buffer.alloc(12);
+    const { bytesRead } = await handle.read(head, 0, 12, 0);
+    return (
+      bytesRead === 12 &&
+      head.toString('ascii', 0, 4) === 'RIFF' &&
+      head.toString('ascii', 8, 12) === 'WAVE'
+    );
+  } finally {
+    await handle.close();
   }
 }

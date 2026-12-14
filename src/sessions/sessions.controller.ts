@@ -4,49 +4,44 @@ import {
   Delete,
   Get,
   HttpCode,
-  HttpStatus,
   Param,
   Post,
   Put,
+  UseGuards,
 } from '@nestjs/common';
-
-import type {
-  CreateSessionDto,
-  MixerSession,
-  UpdateSessionDto,
-} from './session.types';
+import { AuthGuard, CurrentUser } from '../auth/auth.guard';
+import type { AuthUser } from '../auth/auth.service';
 import { SessionsService } from './sessions.service';
 
-@Controller('sessions')
+@Controller('api/sessions')
+@UseGuards(AuthGuard)
 export class SessionsController {
-  constructor(private readonly service: SessionsService) {}
+  constructor(private readonly sessions: SessionsService) {}
 
-  @Get()
-  findAll(): Promise<MixerSession[]> {
-    return this.service.findAll();
+  @Get() list(@CurrentUser() user: AuthUser) {
+    return this.sessions.list(user);
   }
-
-  @Post()
-  create(@Body() dto: CreateSessionDto): Promise<MixerSession> {
-    return this.service.create(dto);
+  @Post() create(
+    @CurrentUser() user: AuthUser,
+    @Body() body: Record<string, unknown>,
+  ) {
+    return this.sessions.create(user, body ?? {});
   }
-
-  @Get(':id')
-  findOne(@Param('id') id: string): Promise<MixerSession> {
-    return this.service.findOne(id);
+  @Get(':id') findOne(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    return this.sessions.findOne(user, id);
   }
-
-  @Put(':id')
-  update(
+  @Put(':id') update(
+    @CurrentUser() user: AuthUser,
     @Param('id') id: string,
-    @Body() dto: UpdateSessionDto,
-  ): Promise<MixerSession> {
-    return this.service.update(id, dto);
+    @Body() body: Record<string, unknown>,
+  ) {
+    return this.sessions.update(user, id, body ?? {});
   }
-
-  @Delete(':id')
-  @HttpCode(HttpStatus.NO_CONTENT)
-  remove(@Param('id') id: string): Promise<void> {
-    return this.service.remove(id);
+  @Delete(':id') @HttpCode(200) async remove(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+  ) {
+    await this.sessions.remove(user, id);
+    return { ok: true };
   }
 }
