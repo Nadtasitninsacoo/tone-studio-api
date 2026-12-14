@@ -5,6 +5,7 @@ import { AuthModule } from './auth/auth.module';
 import { DatabaseModule } from './database/database.module';
 import { HealthController } from './health/health.controller';
 import { RecordingsModule } from './recordings/recordings.module';
+import { RelayModule } from './relay/relay.module';
 import { ScenesModule } from './scenes/scenes.module';
 import { SessionsModule } from './sessions/sessions.module';
 import { SoundCodesModule } from './sound-codes/sound-codes.module';
@@ -17,6 +18,7 @@ import { SoundCodesModule } from './sound-codes/sound-codes.module';
     SessionsModule,
     ScenesModule,
     SoundCodesModule,
+    RelayModule,
   ],
   controllers: [AppController, HealthController],
   providers: [AppService],
