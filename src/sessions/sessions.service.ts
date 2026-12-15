@@ -1,336 +1,128 @@
-import {
-  BadRequestException,
-  Injectable,
-  NotFoundException,
-  OnModuleInit,
-} from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
+import { Injectable } from '@nestjs/common';
+import { apiError, noDatabase } from '../auth/auth.errors';
+import type { AuthUser } from '../auth/auth.service';
+import { isUuid } from '../common/ids';
+import { DatabaseService } from '../database/database.service';
 
-import type {
-  ChannelConfig,
-  CreateSessionDto,
-  MasterConfig,
-  MixerSession,
-  UpdateSessionDto,
-} from './session.types';
-import { SessionsStorage } from './sessions.storage';
+type Row = Record<string, unknown>;
+const notFound = () => apiError(404, 'not-found', 'ไม่พบฉากนี้');
 
-const ID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const toSession = (row: Row) => ({
+  id: String(row.id),
+  name: String(row.name),
+  createdAt: Number(row.createdAt),
+  updatedAt: Number(row.updatedAt),
+  channels: Array.isArray(row.channels) ? (row.channels as unknown[]) : [],
+  master: row.master ?? {},
+});
 
-// eslint-disable-next-line no-control-regex
-const CONTROL_CHARS = /[\u0000-\u001F\u007F]/g;
+const COLUMNS =
+  'id, name, created_at AS createdAt, updated_at AS updatedAt, channels, master';
 
+/** Saved desk scenes. `owner_id = ?` is in every statement, filled only from `user.id`. The server mints the id. */
 @Injectable()
-export class SessionsService implements OnModuleInit {
-  constructor(private readonly storage: SessionsStorage) {}
+export class SessionsService {
+  constructor(private readonly database: DatabaseService) {}
 
-  async onModuleInit(): Promise<void> {
-    await this.storage.ensureReady();
+  private pool() {
+    const pool = this.database.getPool();
+    if (pool === null) throw noDatabase();
+    return pool;
   }
 
-  findAll(): Promise<MixerSession[]> {
-    return this.storage.list();
+  async list(user: AuthUser) {
+    const [rows] = await this.pool().execute(
+      `SELECT ${COLUMNS} FROM mixer_sessions WHERE owner_id = ? ORDER BY updated_at DESC`,
+      [user.id],
+    );
+    return (rows as Row[]).map(toSession);
   }
 
-  private assertValidId(id: string): void {
-    if (!ID_PATTERN.test(id)) {
-      throw new BadRequestException('Malformed session id.');
+  async findOne(user: AuthUser, id: string) {
+    if (!isUuid(id)) throw notFound();
+    const [rows] = await this.pool().execute(
+      `SELECT ${COLUMNS} FROM mixer_sessions WHERE id = ? AND owner_id = ?`,
+      [id, user.id],
+    );
+    const row = (rows as Row[])[0];
+    if (row === undefined) throw notFound();
+    return toSession(row);
+  }
+
+  async create(user: AuthUser, body: Record<string, unknown>) {
+    const name =
+      typeof body.name === 'string' ? body.name.trim().slice(0, 255) : '';
+    if (name.length === 0) throw apiError(400, 'bad-name', 'ต้องตั้งชื่อฉาก');
+    if (!Array.isArray(body.channels))
+      throw apiError(400, 'bad-channels', 'channels ไม่ถูกต้อง');
+    if (typeof body.master !== 'object' || body.master === null) {
+      throw apiError(400, 'bad-master', 'master ไม่ถูกต้อง');
     }
-  }
-
-  async findOne(id: string): Promise<MixerSession> {
-    this.assertValidId(id);
-    const session = await this.storage.findById(id);
-    if (!session) {
-      throw new NotFoundException(`No session with id ${id}.`);
-    }
-    return session;
-  }
-
-  async create(dto: CreateSessionDto): Promise<MixerSession> {
     const id = randomUUID();
     const now = Date.now();
-
-    const name = this.sanitiseText(dto.name, 'New Session').slice(0, 100);
-
-    const channels = this.validateAndBuildChannels(dto.channels ?? []);
-    const master = this.validateAndBuildMaster(dto.master);
-
-    const session: MixerSession = {
+    await this.pool().execute(
+      `INSERT INTO mixer_sessions (id, owner_id, name, created_at, updated_at, channels, master)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        user.id,
+        name,
+        now,
+        now,
+        JSON.stringify(body.channels),
+        JSON.stringify(body.master),
+      ],
+    );
+    return {
       id,
       name,
       createdAt: now,
       updatedAt: now,
-      channels,
-      master,
-    };
-
-    return this.storage.save(session);
-  }
-
-  async update(id: string, dto: UpdateSessionDto): Promise<MixerSession> {
-    const existing = await this.findOne(id);
-
-    const now = Date.now();
-    const name =
-      dto.name !== undefined
-        ? this.sanitiseText(dto.name, existing.name).slice(0, 100)
-        : existing.name;
-
-    const channels =
-      dto.channels !== undefined
-        ? this.validateAndBuildChannels(dto.channels, existing.channels)
-        : existing.channels;
-
-    const master =
-      dto.master !== undefined
-        ? this.validateAndBuildMaster(dto.master, existing.master)
-        : existing.master;
-
-    const updated: MixerSession = {
-      ...existing,
-      name,
-      channels,
-      master,
-      updatedAt: now,
-    };
-
-    return this.storage.save(updated);
-  }
-
-  async remove(id: string): Promise<void> {
-    this.assertValidId(id);
-    const removed = await this.storage.remove(id);
-    if (!removed) {
-      throw new NotFoundException(`No session with id ${id}.`);
-    }
-  }
-
-  private sanitiseText(raw: string | undefined, fallback: string): string {
-    const cleaned = (raw ?? '').replace(CONTROL_CHARS, '').trim();
-    return cleaned || fallback;
-  }
-
-  private validateAndBuildChannels(
-    rawChannels: ChannelConfig[],
-    existingChannels?: ChannelConfig[],
-  ): ChannelConfig[] {
-    return rawChannels.map((c, idx) => {
-      const id = this.sanitiseText(c.id, `channel-${idx}`);
-      const existing = existingChannels?.find((ec) => ec.id === id);
-
-      const name = this.sanitiseText(
-        c.name,
-        existing ? existing.name : `Channel ${idx + 1}`,
-      ).slice(0, 50);
-
-      const volume = this.validateNumber(c.volume, 'volume', {
-        min: 0,
-        max: 10,
-        fallback: existing ? existing.volume : 1.0,
-      });
-
-      const pan = this.validateNumber(c.pan, 'pan', {
-        min: -1.0,
-        max: 1.0,
-        fallback: existing ? existing.pan : 0.0,
-      });
-
-      const phaseInverted =
-        c.phaseInverted !== undefined
-          ? !!c.phaseInverted
-          : existing
-            ? existing.phaseInverted
-            : false;
-      const muted =
-        c.muted !== undefined ? !!c.muted : existing ? existing.muted : false;
-      const soloed =
-        c.soloed !== undefined
-          ? !!c.soloed
-          : existing
-            ? existing.soloed
-            : false;
-
-      const hpfEnabled =
-        c.hpfEnabled !== undefined
-          ? !!c.hpfEnabled
-          : existing
-            ? existing.hpfEnabled
-            : false;
-      const hpfFrequency = this.validateNumber(c.hpfFrequency, 'hpfFrequency', {
-        min: 20,
-        max: 20000,
-        fallback: existing ? existing.hpfFrequency : 80,
-      });
-
-      const lpfEnabled =
-        c.lpfEnabled !== undefined
-          ? !!c.lpfEnabled
-          : existing
-            ? existing.lpfEnabled
-            : false;
-      const lpfFrequency = this.validateNumber(c.lpfFrequency, 'lpfFrequency', {
-        min: 20,
-        max: 20000,
-        fallback: existing ? existing.lpfFrequency : 20000,
-      });
-
-      const eqLow = this.validateNumber(c.eqLow, 'eqLow', {
-        min: -24,
-        max: 24,
-        fallback: existing ? existing.eqLow : 0,
-      });
-
-      const eqMid = this.validateNumber(c.eqMid, 'eqMid', {
-        min: -24,
-        max: 24,
-        fallback: existing ? existing.eqMid : 0,
-      });
-
-      const eqHigh = this.validateNumber(c.eqHigh, 'eqHigh', {
-        min: -24,
-        max: 24,
-        fallback: existing ? existing.eqHigh : 0,
-      });
-
-      let recordingId: string | null = existing ? existing.recordingId : null;
-      if (c.recordingId !== undefined) {
-        if (c.recordingId) {
-          if (!ID_PATTERN.test(c.recordingId)) {
-            throw new BadRequestException(
-              `Malformed recordingId in channel ${name}.`,
-            );
-          }
-          recordingId = c.recordingId;
-        } else {
-          recordingId = null;
-        }
-      }
-
-      return {
-        id,
-        name,
-        muted,
-        soloed,
-        volume,
-        pan,
-        phaseInverted,
-        hpfEnabled,
-        hpfFrequency,
-        lpfEnabled,
-        lpfFrequency,
-        eqLow,
-        eqMid,
-        eqHigh,
-        recordingId,
-      };
-    });
-  }
-
-  private validateAndBuildMaster(
-    rawMaster?: Partial<MasterConfig>,
-    existingMaster?: MasterConfig,
-  ): MasterConfig {
-    const volume = this.validateNumber(rawMaster?.volume, 'master.volume', {
-      min: 0,
-      max: 10,
-      fallback: existingMaster ? existingMaster.volume : 1.0,
-    });
-
-    const limiterEnabled =
-      rawMaster?.limiterEnabled !== undefined
-        ? !!rawMaster.limiterEnabled
-        : existingMaster
-          ? existingMaster.limiterEnabled
-          : false;
-
-    const limiterThresholdDb = this.validateNumber(
-      rawMaster?.limiterThresholdDb,
-      'master.limiterThresholdDb',
-      {
-        min: -100,
-        max: 0,
-        fallback: existingMaster ? existingMaster.limiterThresholdDb : 0,
-      },
-    );
-
-    const crossoverEnabled =
-      rawMaster?.crossoverEnabled !== undefined
-        ? !!rawMaster.crossoverEnabled
-        : existingMaster
-          ? existingMaster.crossoverEnabled
-          : false;
-
-    const subCutoffHz = this.validateNumber(
-      rawMaster?.subCutoffHz,
-      'master.subCutoffHz',
-      {
-        min: 20,
-        max: 1000,
-        fallback: existingMaster ? existingMaster.subCutoffHz : 80,
-      },
-    );
-
-    const mainCutoffHz = this.validateNumber(
-      rawMaster?.mainCutoffHz,
-      'master.mainCutoffHz',
-      {
-        min: 20,
-        max: 20000,
-        fallback: existingMaster ? existingMaster.mainCutoffHz : 80,
-      },
-    );
-
-    const subDelayMs = this.validateNumber(
-      rawMaster?.subDelayMs,
-      'master.subDelayMs',
-      {
-        min: 0,
-        max: 1000,
-        fallback: existingMaster ? existingMaster.subDelayMs : 0,
-      },
-    );
-
-    const mainDelayMs = this.validateNumber(
-      rawMaster?.mainDelayMs,
-      'master.mainDelayMs',
-      {
-        min: 0,
-        max: 1000,
-        fallback: existingMaster ? existingMaster.mainDelayMs : 0,
-      },
-    );
-
-    return {
-      volume,
-      limiterEnabled,
-      limiterThresholdDb,
-      crossoverEnabled,
-      subCutoffHz,
-      mainCutoffHz,
-      subDelayMs,
-      mainDelayMs,
+      channels: body.channels,
+      master: body.master,
     };
   }
 
-  private validateNumber(
-    val: number | undefined,
-    field: string,
-    bounds: { min: number; max: number; fallback: number },
-  ): number {
-    if (val === undefined) return bounds.fallback;
-    const num = Number(val);
-    if (!Number.isFinite(num)) {
-      throw new BadRequestException(
-        `Field "${field}" must be a finite number.`,
-      );
+  /** A partial update leaves untouched columns alone: a patch carrying only a name must not blank the desk. */
+  async update(user: AuthUser, id: string, body: Record<string, unknown>) {
+    if (!isUuid(id)) throw notFound();
+    const sets: string[] = [];
+    const values: Array<string | number> = [];
+    if (typeof body.name === 'string') {
+      sets.push('name = ?');
+      values.push(body.name.trim().slice(0, 255));
     }
-    if (num < bounds.min || num > bounds.max) {
-      throw new BadRequestException(
-        `Field "${field}" must be between ${bounds.min} and ${bounds.max}.`,
-      );
+    if (Array.isArray(body.channels)) {
+      sets.push('channels = ?');
+      values.push(JSON.stringify(body.channels));
     }
-    return num;
+    if (typeof body.master === 'object' && body.master !== null) {
+      sets.push('master = ?');
+      values.push(JSON.stringify(body.master));
+    }
+    if (sets.length === 0)
+      throw apiError(400, 'empty-patch', 'ไม่มีอะไรให้แก้');
+
+    sets.push('updated_at = ?');
+    values.push(Date.now(), id, user.id);
+    const [result] = await this.pool().execute(
+      `UPDATE mixer_sessions SET ${sets.join(', ')} WHERE id = ? AND owner_id = ?`,
+      values,
+    );
+    // affectedRows is 0 both when the id is not theirs and when it does not exist: the same 404.
+    if ((result as { affectedRows?: number }).affectedRows === 0)
+      throw notFound();
+    return this.findOne(user, id);
+  }
+
+  async remove(user: AuthUser, id: string): Promise<void> {
+    if (!isUuid(id)) throw notFound();
+    const [result] = await this.pool().execute(
+      'DELETE FROM mixer_sessions WHERE id = ? AND owner_id = ?',
+      [id, user.id],
+    );
+    if ((result as { affectedRows?: number }).affectedRows === 0)
+      throw notFound();
   }
 }

@@ -3,6 +3,23 @@
 Read [README.md](README.md) first; it covers the API surface, storage layout and
 measured limits. This file is only the things that are easy to break.
 
+## 2026-12 rewrite — read this before the rules below
+
+Recordings and sessions were rewritten: the file-based store (`index.json`, the in-memory write lock,
+sidecar peak files, `STORAGE_DIR`) is **gone**, and the routes now live under `/api/*` with accounts.
+The rules below about `index.json`, the write lock and write order describe the removed store and no longer
+apply. What replaced them, and must not be undone:
+
+- **`owner_id = ?` is in the WHERE clause of every statement, filled only from the authenticated user**,
+  never from the request. A miss and a not-yours are the same 404. `AuthGuard` runs before every data handler.
+- **Take audio is on disk (`RECORDINGS_DIR`), metadata in MySQL.** Files are written by multer under a name
+  of ours; the stored value is a basename, always resolved inside the root. Uploads are checked for RIFF/WAVE.
+- **Playback uses a scoped HMAC grant (`?g=`), never the session token in a URL.**
+- **No database is `503 no-database`, not a crash.** `GET /health` always answers 200.
+- `db/schema.sql` is applied by an admin account (`npm run db:schema`); the app's own DB user must not have CREATE.
+- The ownership suite (`test/ownership.e2e-spec.ts`) needs a throwaway MySQL (`TEST_DB_NAME`) and is skipped otherwise —
+  **until it has been run once against a real database, treat ownership as unproven.**
+
 ## This service stands alone
 
 This directory is the whole project and its own git repository. There is no
