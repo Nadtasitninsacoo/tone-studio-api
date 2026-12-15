@@ -178,7 +178,7 @@ const better = (a: Score, b: Score | null) =>
   (Math.abs(a.value - b.value) <= 1e-9 && a.offsetCost < b.offsetCost - 1e-9);
 
 export interface NotchPlan {
-  method: 'exact' | 'greedy';
+  method: 'exact' | 'greedy' | 'quantum';
   notches: { hz: number; covers: number[] }[];
   coveredDb: number;
   totalDb: number;

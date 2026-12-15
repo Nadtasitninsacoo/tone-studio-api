@@ -1,5 +1,5 @@
 import { Test } from '@nestjs/testing';
-import type { INestApplication } from '@nestjs/common';
+import type { ExecutionContext, INestApplication } from '@nestjs/common';
 import request from 'supertest';
 import type { App } from 'supertest/types';
 import { AuthGuard } from '../src/auth/auth.guard';
@@ -7,6 +7,7 @@ import { AuthService } from '../src/auth/auth.service';
 import { DatabaseService } from '../src/database/database.service';
 import { NotchController } from '../src/notch/notch.controller';
 import { NotchService } from '../src/notch/notch.service';
+import { QuantumNotchService } from '../src/notch/quantum.service';
 
 interface Reply {
   method?: string;
@@ -35,10 +36,20 @@ describe('POST /api/notch/solve (no database needed)', () => {
     beforeAll(async () => {
       const moduleRef = await Test.createTestingModule({
         controllers: [NotchController],
-        providers: [NotchService],
+        providers: [NotchService, QuantumNotchService],
       })
         .overrideGuard(AuthGuard)
-        .useValue({ canActivate: () => true })
+        .useValue({
+          canActivate: (context: ExecutionContext) => {
+            // What the real guard does after it has checked a token: attach the user.
+            context.switchToHttp().getRequest<{ user?: unknown }>().user = {
+              id: 'tester',
+              email: 't@x',
+              displayName: 'T',
+            };
+            return true;
+          },
+        })
         .compile();
       app = moduleRef.createNestApplication();
       await app.init();
@@ -66,6 +77,58 @@ describe('POST /api/notch/solve (no database needed)', () => {
       expect(typeof reply(res).message).toBe('string');
     });
 
+    it('reports whether IBM is configured without revealing anything about it', async () => {
+      const saved = { ...process.env };
+      delete process.env.IBM_QUANTUM_API_KEY;
+      delete process.env.IBM_QUANTUM_CRN;
+      try {
+        const res = await request(app.getHttpServer())
+          .get('/api/notch/status')
+          .expect(200);
+        expect(res.body).toEqual({
+          quantum: { configured: false, maxQubits: 10 },
+        });
+        process.env.IBM_QUANTUM_API_KEY = 'a-secret-key-value';
+        process.env.IBM_QUANTUM_CRN =
+          'crn:v1:bluemix:public:quantum-computing:us-east:a/x:y::';
+        const on = await request(app.getHttpServer())
+          .get('/api/notch/status')
+          .expect(200);
+        expect(on.body).toEqual({
+          quantum: { configured: true, maxQubits: 10 },
+        });
+        expect(JSON.stringify(on.body)).not.toContain('a-secret-key-value');
+      } finally {
+        process.env = saved;
+      }
+    });
+
+    it('answers a quantum request with 501 and a plain reason when IBM is not set up', async () => {
+      const saved = { ...process.env };
+      delete process.env.IBM_QUANTUM_API_KEY;
+      try {
+        const res = await request(app.getHttpServer())
+          .post('/api/notch/quantum')
+          .send(body)
+          .expect(501);
+        expect(reply(res).error).toBe('quantum-not-configured');
+      } finally {
+        process.env = saved;
+      }
+    });
+
+    it('answers a malformed or unknown job id with 404, never a lookup', async () => {
+      await request(app.getHttpServer())
+        .get('/api/notch/quantum/..%2Fetc')
+        .expect(404);
+      await request(app.getHttpServer())
+        .get('/api/notch/quantum/unknownjob')
+        .expect(404);
+      await request(app.getHttpServer())
+        .delete('/api/notch/quantum/unknownjob')
+        .expect(404);
+    });
+
     it('refuses an empty body and a body that is not JSON-shaped', async () => {
       await request(app.getHttpServer())
         .post('/api/notch/solve')
@@ -86,6 +149,7 @@ describe('POST /api/notch/solve (no database needed)', () => {
         controllers: [NotchController],
         providers: [
           NotchService,
+          QuantumNotchService,
           AuthGuard,
           { provide: AuthService, useValue: { userFromToken: () => null } },
           { provide: DatabaseService, useValue: { isConfigured: () => true } },
